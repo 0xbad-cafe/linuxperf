@@ -1,0 +1,17 @@
+# Local environment & credentials (never commit)
+.env
+*.env
+!*.env.example
+local.conf
+config.json
+!config.example.json
+hosts.local
+
+# Logs, captures, and flamegraphs
+*.log
+*.pcap
+*.perf
+perf.data*
+*.svg
+/tmp/
+/scratch/
