@@ -1,0 +1,17 @@
+title = "linuxperf secret & IP scanner"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "hardcoded-ipv4"
+description = "Detect hardcoded non-documentation IPv4 addresses"
+regex = '''\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b'''
+[rules.allowlist]
+regexes = [
+  '''127\.0\.0\.1''',
+  '''0\.0\.0\.0''',
+  '''192\.0\.2\.\d+''',      # TEST-NET-1 (RFC 5737)
+  '''198\.51\.100\.\d+''',   # TEST-NET-2 (RFC 5737)
+  '''203\.0\.113\.\d+'''     # TEST-NET-3 (RFC 5737)
+]
