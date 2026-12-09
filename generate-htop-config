@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""
+Generate an aligned htoprc-cores based on lscpu topology.
+
+Generate a 4-column config (S0 Primary | S0 Sibling | S1 Primary | S1 Sibling)
+Cuts header height in half (~34 lines) so the process table is visible.
+
+Launch with:  HTOPRC=~/.config/htop/htoprc-cores htop
+Or use the htop-cores wrapper in this repo.
+
+Also prints a description of the socket/core layout, and can optionally
+draw a compact tabular diagram of sockets, cores, and sibling threads.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+# (socket, core) -> sorted list of logical CPU IDs (siblings)
+Topology = dict[tuple[int, int], list[int]]
+
+COLS_PER_ROW = 8
+LSCPU_CMD = ["lscpu", "-p=CPU,CORE,SOCKET,NODE"]
+# Quiet SSH: hide host-key / banner warnings while still failing on real errors.
+SSH_BASE = ["ssh", "-q"]
+
+
+class Ansi:
+    """Terminal colors; no-ops when stdout is not a TTY or --no-color."""
+
+    def __init__(self, enabled: bool | None = None):
+        if enabled is None:
+            enabled = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+        self.enabled = enabled
+
+    def _wrap(self, code: str, text: str) -> str:
+        if not self.enabled:
+            return text
+        return f"\033[{code}m{text}\033[0m"
+
+    def bold(self, text: str) -> str:
+        return self._wrap("1", text)
+
+    def dim(self, text: str) -> str:
+        return self._wrap("2", text)
+
+    def cyan(self, text: str) -> str:
+        return self._wrap("36", text)
+
+    def yellow(self, text: str) -> str:
+        return self._wrap("33", text)
+
+    def green(self, text: str) -> str:
+        return self._wrap("32", text)
+
+    def magenta(self, text: str) -> str:
+        return self._wrap("35", text)
+
+
+def fetch_lscpu(host: str | None = None) -> str:
+    """Run lscpu locally, or on a remote host via SSH."""
+    if host:
+        cmd = [*SSH_BASE, host, "lscpu", "-p=CPU,CORE,SOCKET,NODE"]
+    else:
+        cmd = list(LSCPU_CMD)
+
+    try:
+        return subprocess.check_output(cmd, text=True)
+    except FileNotFoundError as err:
+        missing = "ssh" if host and err.filename == "ssh" else "lscpu"
+        sys.exit(f"Error: '{missing}' command not found.")
+    except subprocess.CalledProcessError as err:
+        where = f" on {host}" if host else ""
+        sys.exit(f"Error running lscpu{where}: {err}")
+
+
+def parse_lscpu_output(output: str) -> Topology:
+    """Parse parsable lscpu output into (socket, core) -> [logical CPU IDs]."""
+    core_map: Topology = defaultdict(list)
+    for line in output.splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        parts = line.strip().split(",")
+        cpu = int(parts[0])
+        core = int(parts[1])
+        socket = int(parts[2])
+        core_map[(socket, core)].append(cpu)
+
+    for key in core_map:
+        core_map[key].sort()
+
+    return dict(sorted(core_map.items()))
+
+
+def get_topology(host: str | None = None) -> Topology:
+    """Fetch and parse CPU topology from the local or remote host."""
+    return parse_lscpu_output(fetch_lscpu(host))
+
+
+def get_cpu_model(host: str | None = None) -> str | None:
+    """Fetch CPU model name from lscpu output."""
+    if host:
+        cmd = [*SSH_BASE, host, "lscpu"]
+    else:
+        cmd = ["lscpu"]
+
+    try:
+        output = subprocess.check_output(cmd, text=True)
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        # If lscpu fails, return None silently
+        return None
+
+    for line in output.splitlines():
+        if line.startswith("Model name:"):
+            # Extract everything after "Model name:" and strip
+            return line.split(":", 1)[1].strip()
+    return None
+
+
+def columns_from_topology(core_map: Topology) -> tuple[list[int], list[int]]:
+    """Primary threads (left) and HT siblings (right) for htop columns."""
+    col_left: list[int] = []
+    col_right: list[int] = []
+    for threads in core_map.values():
+        col_left.append(threads[0])
+        if len(threads) > 1:
+            col_right.append(threads[1])
+    return col_left, col_right
+
+
+def _cpu_meter(cpu: int) -> str:
+    """htop meter ID for Linux CPU N (CPU(N+1))."""
+    return f"CPU({cpu + 1})"
+
+
+def _socket_thread_columns(
+    core_map: Topology,
+) -> dict[int, tuple[list[int], list[int | None]]]:
+    """
+    Per socket: (primary CPUs, sibling CPUs-or-None).
+
+    Sibling list is empty when the machine has no HT; otherwise aligned
+    with primaries (None where a core has no sibling).
+    """
+    has_siblings = any(len(threads) > 1 for threads in core_map.values())
+    by_socket: dict[int, tuple[list[int], list[int | None]]] = {}
+    sockets = sorted({socket for socket, _core in core_map})
+    for socket in sockets:
+        primaries: list[int] = []
+        siblings: list[int | None] = []
+        for (sock, _core), threads in core_map.items():
+            if sock != socket:
+                continue
+            primaries.append(threads[0])
+            if has_siblings:
+                siblings.append(threads[1] if len(threads) > 1 else None)
+        by_socket[socket] = (primaries, siblings)
+    return by_socket
+
+
+def htop_meter_columns(
+    core_map: Topology,
+) -> tuple[str, list[tuple[list[str], list[str]]]]:
+    """
+    Build htop header layout + per-column (meters, modes).
+
+    Dual-socket with HT -> four_25_25_25_25:
+      S0 Primary | S0 Sibling | S1 Primary | S1 Sibling
+    (cuts header height roughly in half vs stacking sockets vertically).
+
+    Otherwise -> two_50_50 with Blank rows at socket boundaries:
+      Primary | Sibling
+    """
+    by_socket = _socket_thread_columns(core_map)
+    sockets = sorted(by_socket)
+    has_siblings = any(siblings for _p, siblings in by_socket.values())
+
+    def cpu_col(cpus: list[int | None]) -> tuple[list[str], list[str]]:
+        meters: list[str] = []
+        modes: list[str] = []
+        for cpu in cpus:
+            if cpu is None:
+                meters.append("Blank")
+            else:
+                meters.append(_cpu_meter(cpu))
+            modes.append("1")
+        return meters, modes
+
+    # Preferred compact layout for the common 2-socket HT server case.
+    if len(sockets) == 2 and has_siblings:
+        s0, s1 = sockets
+        p0, sib0 = by_socket[s0]
+        p1, sib1 = by_socket[s1]
+        cols = [
+            cpu_col(list(p0)),
+            cpu_col(sib0),
+            cpu_col(list(p1)),
+            cpu_col(sib1),
+        ]
+        # Put system meters under the first/last columns to keep height down.
+        cols[0][0].extend(["Memory", "Swap"])
+        cols[0][1].extend(["1", "1"])
+        cols[3][0].extend(["Tasks", "LoadAverage", "Uptime"])
+        cols[3][1].extend(["2", "2", "2"])
+        return "four_25_25_25_25", cols
+
+    # Fallback: two columns, Blank between sockets.
+    left_m: list[str] = []
+    left_modes: list[str] = []
+    right_m: list[str] = []
+    right_modes: list[str] = []
+    for i, socket in enumerate(sockets):
+        if i > 0:
+            left_m.append("Blank")
+            left_modes.append("1")
+            if has_siblings:
+                right_m.append("Blank")
+                right_modes.append("1")
+        primaries, siblings = by_socket[socket]
+        for cpu in primaries:
+            left_m.append(_cpu_meter(cpu))
+            left_modes.append("1")
+        if has_siblings:
+            for cpu in siblings:
+                right_m.append(_cpu_meter(cpu) if cpu is not None else "Blank")
+                right_modes.append("1")
+
+    left_m.extend(["Memory", "Swap"])
+    left_modes.extend(["1", "1"])
+    right_m.extend(["Tasks", "LoadAverage", "Uptime"])
+    right_modes.extend(["2", "2", "2"])
+    return "two_50_50", [(left_m, left_modes), (right_m, right_modes)]
+
+
+def _id_ranges(ids: list[int]) -> str:
+    """Collapse sorted integers into compact range text, e.g. '0-3,8,10-11'."""
+    if not ids:
+        return ""
+    ranges: list[str] = []
+    start = prev = ids[0]
+    for n in ids[1:]:
+        if n == prev + 1:
+            prev = n
+            continue
+        ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+        start = prev = n
+    ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+    return ",".join(ranges)
+
+
+def _fmt_count_range(values: list[int]) -> str:
+    lo, hi = min(values), max(values)
+    return str(lo) if lo == hi else f"{lo}–{hi}"
+
+
+def describe_topology(core_map: Topology, ansi: Ansi, cpu_model: str | None = None) -> str:
+    """Compact table of sockets, cores, and threads."""
+    sockets: dict[int, list[tuple[int, list[int]]]] = defaultdict(list)
+    for (socket, core), threads in core_map.items():
+        sockets[socket].append((core, threads))
+
+    n_sockets = len(sockets)
+    n_cores = len(core_map)
+    n_cpus = sum(len(t) for t in core_map.values())
+    threads_per_core = [len(t) for t in core_map.values()]
+    sock_word = "socket" if n_sockets == 1 else "sockets"
+    core_word = "core" if n_cores == 1 else "cores"
+    cpu_word = "CPU" if n_cpus == 1 else "CPUs"
+    tpc = _fmt_count_range(threads_per_core)
+    tpc_word = "thread/core" if tpc == "1" else "threads/core"
+
+    lines = []
+    if cpu_model:
+        lines.append(f"{ansi.bold('CPU:')} {cpu_model}")
+    else:
+        lines.append(ansi.bold("CPU topology"))
+    lines.append(
+        ansi.dim(
+            f"{n_sockets} {sock_word}, {n_cores} {core_word}, "
+            f"{n_cpus} {cpu_word}, {tpc} {tpc_word}"
+        )
+    )
+    lines.append("")
+
+    headers = ["Socket", "Cores", "CPUs", "Threads", "Core IDs", "CPU IDs"]
+    rows: list[list[str]] = []
+    for socket in sorted(sockets):
+        cores = sorted(sockets[socket], key=lambda x: x[0])
+        all_cpus = sorted(cpu for _, threads in cores for cpu in threads)
+        core_ids = [c for c, _ in cores]
+        sock_threads = [len(t) for _, t in cores]
+        rows.append(
+            [
+                str(socket),
+                str(len(cores)),
+                str(len(all_cpus)),
+                _fmt_count_range(sock_threads),
+                _id_ranges(core_ids),
+                _id_ranges(all_cpus),
+            ]
+        )
+    lines.extend(_fmt_table(headers, rows, ansi))
+    return "\n".join(lines)
+
+
+def _sibling_cell(threads: list[int], ansi: Ansi) -> str:
+    """Format a core's hardware threads as primary/sibling[/...]."""
+    parts = []
+    for i, cpu in enumerate(threads):
+        text = str(cpu)
+        if i == 0:
+            parts.append(ansi.green(text))
+        else:
+            parts.append(ansi.yellow(text))
+    return "/".join(parts)
+
+
+def draw_topology_diagram(core_map: Topology, ansi: Ansi) -> str:
+    """
+    Per-socket grid of cores: 8 columns per row, each cell primary/sibling.
+    Example cell: 0/32
+    """
+    sockets: dict[int, list[tuple[int, list[int]]]] = defaultdict(list)
+    for (socket, core), threads in core_map.items():
+        sockets[socket].append((core, threads))
+
+    lines = [ansi.bold("Topology")]
+
+    for socket in sorted(sockets):
+        cores = sorted(sockets[socket], key=lambda x: x[0])
+        cells = [_sibling_cell(threads, ansi) for _, threads in cores]
+        plain_cells = ["/".join(str(c) for c in threads) for _, threads in cores]
+        col_width = max((len(c) for c in plain_cells), default=1)
+        label = f"Socket {socket}"
+        prefix_cont = " " * len(label) + "  "
+
+        for row_i, row_start in enumerate(range(0, len(cells), COLS_PER_ROW)):
+            row_cells = cells[row_start : row_start + COLS_PER_ROW]
+            row_plain = plain_cells[row_start : row_start + COLS_PER_ROW]
+            padded = []
+            for colored, plain in zip(row_cells, row_plain):
+                pad = col_width - len(plain)
+                padded.append(" " * pad + colored)
+            while len(padded) < COLS_PER_ROW and len(cells) > COLS_PER_ROW:
+                padded.append(" " * col_width)
+            prefix = (
+                f"{ansi.cyan(ansi.bold(label))}  " if row_i == 0 else prefix_cont
+            )
+            lines.append(prefix + "  ".join(padded))
+
+    has_siblings = any(len(t) > 1 for t in core_map.values())
+    if has_siblings:
+        lines.append(ansi.dim("cells: primary/sibling"))
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _fmt_table(headers: list[str], rows: list[list[str]], ansi: Ansi) -> list[str]:
+    """Right-aligned-ish left-padded column table; first column cyan when colored."""
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+
+    def fmt_row(cells: list[str], *, header: bool = False) -> str:
+        parts = []
+        for i, cell in enumerate(cells):
+            text = f"{cell:<{widths[i]}}"
+            if header:
+                text = ansi.bold(text)
+            elif i == 0:
+                text = ansi.cyan(text)
+            parts.append(text)
+        return "  ".join(parts)
+
+    lines = [
+        fmt_row(headers, header=True),
+        "  ".join("-" * w for w in widths),
+    ]
+    for row in rows:
+        lines.append(fmt_row(row))
+    return lines
+
+def generate_htoprc(core_map: Topology) -> str:
+    # htop meter IDs are 1-based (CPU(1) tracks Linux CPU 0), but with
+    # cpu_count_from_one=0 the UI labels match Linux (CPU0, CPU1, ...).
+    layout, columns = htop_meter_columns(core_map)
+
+    meter_lines = []
+    for i, (meters, modes) in enumerate(columns):
+        meter_lines.append(f"column_meters_{i}={' '.join(meters)}")
+        meter_lines.append(f"column_meter_modes_{i}={' '.join(modes)}")
+
+    if layout.startswith("four_"):
+        layout_comment = (
+            "# Columns: S0 Primary | S0 Sibling | S1 Primary | S1 Sibling"
+        )
+    else:
+        layout_comment = (
+            "# Columns: Primary | Sibling (Blank rows mark socket boundaries)"
+        )
+
+    config_content = f"""# Automatically generated by topology mapper
+{layout_comment}
+# Labels are 0-based (Linux CPU N shown as CPU N); meter IDs use N+1.
+
+fields=0 48 17 18 38 39 40 2 46 47 49 1
+sort_key=46
+sort_direction=-1
+tree_sort_key=0
+tree_sort_direction=1
+hide_kernel_threads=1
+hide_userland_threads=0
+shadow_other_users=0
+show_thread_names=1
+show_program_path=1
+highlight_base_name=1
+highlight_megabytes=1
+highlight_threads=1
+highlight_changes=0
+highlight_changes_delay_secs=5
+find_re_modes=1
+header_margin=1
+expand_system_time=1
+cpu_count_from_one=0
+show_cpu_usage=1
+show_cpu_frequency=1
+show_cpu_temperature=0
+degree_fahrenheit=0
+update_process_names=0
+account_guest_in_cpu_meter=0
+color_scheme=0
+enable_mouse=1
+delay=15
+hide_function_bar=0
+
+header_layout={layout}
+{chr(10).join(meter_lines)}
+"""
+    return config_content
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Generate htoprc-cores with CPU meters aligned by hardware "
+            "sibling threads (4-column for dual-socket HT). "
+            "Launch via HTOPRC=.../htoprc-cores htop or ./htop-cores."
+        )
+    )
+    parser.add_argument(
+        "-d",
+        "--diagram",
+        action="store_true",
+        help="Draw per-socket core grids (8 cols; cells are primary/sibling)",
+    )
+    parser.add_argument(
+        "--describe-only",
+        action="store_true",
+        help="Print topology only; do not write htoprc-cores",
+    )
+    parser.add_argument(
+        "--no-color",
+        action="store_true",
+        help="Disable ANSI colors in topology output",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    ansi = Ansi(enabled=False if args.no_color else None)
+
+    core_map = get_topology()
+    left_cpus, right_cpus = columns_from_topology(core_map)
+
+    print(describe_topology(core_map, ansi))
+    print()
+
+    if args.diagram:
+        print(draw_topology_diagram(core_map, ansi))
+        print()
+
+    if not right_cpus:
+        print("Notice: Hyperthreading appears disabled or single-threaded per core.")
+        print()
+
+    if args.describe_only:
+        return
+
+    htop_dir = Path.home() / ".config" / "htop"
+    cores_file = htop_dir / "htoprc-cores"
+
+    htop_dir.mkdir(parents=True, exist_ok=True)
+
+    layout, columns = htop_meter_columns(core_map)
+    config_str = generate_htoprc(core_map)
+    cores_file.write_text(config_str)
+
+    n_sockets = len({socket for socket, _core in core_map})
+    print(f"Generated {cores_file}")
+    print(
+        f"Mapped {len(left_cpus)} physical cores "
+        f"({len(left_cpus) + len(right_cpus)} total logical threads) "
+        f"across {n_sockets} socket(s)."
+    )
+    print(f"Header layout: {layout} ({len(columns)} columns).")
+    if layout.startswith("four_"):
+        print("Columns: S0 Primary | S0 Sibling | S1 Primary | S1 Sibling")
+    else:
+        print("Columns: Primary | Sibling (Blank rows mark socket boundaries).")
+    print("htop labels match Linux CPU IDs (CPU0, CPU1, …).")
+    print()
+    print("Launch with:")
+    print(f"  HTOPRC={cores_file} htop")
+    print("  # or: ./htop-cores")
+
+
+if __name__ == "__main__":
+    main()
